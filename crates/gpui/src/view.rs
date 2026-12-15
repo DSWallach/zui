@@ -10,6 +10,50 @@ use refineable::Refineable;
 use std::mem;
 use std::{any::TypeId, fmt, ops::Range};
 
+/// Counters for the isolated cached-prepaint probe, in first-failed-check order.
+#[derive(Debug, Default)]
+pub struct CachedPrepaintProbe {
+    pub layout_render: u32,
+    pub missing_state: u32,
+    pub bounds: u32,
+    pub content_mask: u32,
+    pub text_style: u32,
+    pub dirty: u32,
+    pub refreshing: u32,
+    pub unpainted: u32,
+    pub prepaint_range: u32,
+    pub paint_range: u32,
+    pub reused: u32,
+}
+
+thread_local! {
+    static PREPAINT_PROBE: std::cell::RefCell<Option<(FxHashSet<EntityId>, CachedPrepaintProbe)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start counting decisions for the supplied existing entities on this thread.
+pub fn start_cached_prepaint_probe(entities: impl IntoIterator<Item = EntityId>) {
+    PREPAINT_PROBE.with(|probe| {
+        *probe.borrow_mut() = Some((entities.into_iter().collect(), CachedPrepaintProbe::default()));
+    });
+}
+
+/// Stop counting and take the aggregated decisions.
+pub fn finish_cached_prepaint_probe() -> Option<CachedPrepaintProbe> {
+    PREPAINT_PROBE.with(|probe| probe.borrow_mut().take().map(|(_, counts)| counts))
+}
+
+fn count_cached_prepaint(entity: EntityId, counter: impl FnOnce(&mut CachedPrepaintProbe) -> &mut u32) {
+    PREPAINT_PROBE.with(|probe| {
+        if let Some((entities, counts)) = probe.borrow_mut().as_mut()
+            && entities.contains(&entity)
+        {
+            let count = counter(counts);
+            *count = count.saturating_add(1);
+        }
+    });
+}
+
 /// A dynamically-typed view handle that can be downcast to a specific `Entity<V>`.
 ///
 /// This is the type-erased counterpart to [`ViewElement`]: it holds an entity plus
@@ -378,6 +422,7 @@ impl<V: View> Element for ViewElement<V> {
             window.set_view_id(entity_id);
             window.with_rendered_view(entity_id, |window| {
                 if let Some(mut element) = element.take() {
+                    count_cached_prepaint(entity_id, |counts| &mut counts.layout_render);
                     element.prepaint(window, cx);
                     return Some(element);
                 }
@@ -387,6 +432,27 @@ impl<V: View> Element for ViewElement<V> {
                     |element_state, window| {
                         let content_mask = window.content_mask();
                         let text_style = window.text_style();
+
+                        count_cached_prepaint(entity_id, |counts| match element_state.as_ref() {
+                            None => &mut counts.missing_state,
+                            Some(state) if state.cache_key.bounds != bounds => &mut counts.bounds,
+                            Some(state) if state.cache_key.content_mask != content_mask => {
+                                &mut counts.content_mask
+                            }
+                            Some(state) if state.cache_key.text_style != text_style => {
+                                &mut counts.text_style
+                            }
+                            Some(_) if window.dirty_views.contains(&entity_id) => &mut counts.dirty,
+                            Some(_) if window.refreshing => &mut counts.refreshing,
+                            Some(state) if !state.painted => &mut counts.unpainted,
+                            Some(state) if !window.prepaint_range_fits(&state.prepaint_range) => {
+                                &mut counts.prepaint_range
+                            }
+                            Some(state) if !window.paint_range_fits(&state.paint_range) => {
+                                &mut counts.paint_range
+                            }
+                            Some(_) => &mut counts.reused,
+                        });
 
                         if let Some(mut element_state) = element_state
                             && element_state.cache_key.bounds == bounds
