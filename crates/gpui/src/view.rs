@@ -15,7 +15,12 @@ use std::{any::TypeId, fmt, ops::Range};
 pub struct CachedPrepaintProbe {
     pub layout_render: u32,
     pub missing_state: u32,
-    pub bounds: u32,
+    pub origin_only: u32,
+    pub size_only: u32,
+    pub origin_and_size: u32,
+    pub origin_shift_frames: u32,
+    pub multi_row_origin_shift_frames: u32,
+    pub max_shifted_rows_in_frame: usize,
     pub content_mask: u32,
     pub text_style: u32,
     pub dirty: u32,
@@ -27,28 +32,49 @@ pub struct CachedPrepaintProbe {
 }
 
 thread_local! {
-    static PREPAINT_PROBE: std::cell::RefCell<Option<(FxHashSet<EntityId>, CachedPrepaintProbe)>> =
+    static PREPAINT_PROBE: std::cell::RefCell<Option<ActivePrepaintProbe>> =
         const { std::cell::RefCell::new(None) };
+}
+
+struct ActivePrepaintProbe {
+    entities: FxHashSet<EntityId>,
+    counts: CachedPrepaintProbe,
+    shifted_this_frame: FxHashSet<EntityId>,
+}
+
+pub(crate) fn start_cached_prepaint_probe_frame() {
+    PREPAINT_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut() {
+            probe.shifted_this_frame.clear();
+        }
+    });
 }
 
 /// Start counting decisions for the supplied existing entities on this thread.
 pub fn start_cached_prepaint_probe(entities: impl IntoIterator<Item = EntityId>) {
     PREPAINT_PROBE.with(|probe| {
-        *probe.borrow_mut() = Some((entities.into_iter().collect(), CachedPrepaintProbe::default()));
+        *probe.borrow_mut() = Some(ActivePrepaintProbe {
+            entities: entities.into_iter().collect(),
+            counts: CachedPrepaintProbe::default(),
+            shifted_this_frame: FxHashSet::default(),
+        });
     });
 }
 
 /// Stop counting and take the aggregated decisions.
 pub fn finish_cached_prepaint_probe() -> Option<CachedPrepaintProbe> {
-    PREPAINT_PROBE.with(|probe| probe.borrow_mut().take().map(|(_, counts)| counts))
+    PREPAINT_PROBE.with(|probe| probe.borrow_mut().take().map(|probe| probe.counts))
 }
 
-fn count_cached_prepaint(entity: EntityId, counter: impl FnOnce(&mut CachedPrepaintProbe) -> &mut u32) {
+fn count_cached_prepaint(
+    entity: EntityId,
+    counter: impl FnOnce(&mut ActivePrepaintProbe) -> &mut u32,
+) {
     PREPAINT_PROBE.with(|probe| {
-        if let Some((entities, counts)) = probe.borrow_mut().as_mut()
-            && entities.contains(&entity)
+        if let Some(probe) = probe.borrow_mut().as_mut()
+            && probe.entities.contains(&entity)
         {
-            let count = counter(counts);
+            let count = counter(probe);
             *count = count.saturating_add(1);
         }
     });
@@ -422,7 +448,7 @@ impl<V: View> Element for ViewElement<V> {
             window.set_view_id(entity_id);
             window.with_rendered_view(entity_id, |window| {
                 if let Some(mut element) = element.take() {
-                    count_cached_prepaint(entity_id, |counts| &mut counts.layout_render);
+                    count_cached_prepaint(entity_id, |probe| &mut probe.counts.layout_render);
                     element.prepaint(window, cx);
                     return Some(element);
                 }
@@ -433,25 +459,46 @@ impl<V: View> Element for ViewElement<V> {
                         let content_mask = window.content_mask();
                         let text_style = window.text_style();
 
-                        count_cached_prepaint(entity_id, |counts| match element_state.as_ref() {
-                            None => &mut counts.missing_state,
-                            Some(state) if state.cache_key.bounds != bounds => &mut counts.bounds,
+                        count_cached_prepaint(entity_id, |probe| match element_state.as_ref() {
+                            None => &mut probe.counts.missing_state,
+                            Some(state) if state.cache_key.bounds != bounds => {
+                                let origin_changed = state.cache_key.bounds.origin != bounds.origin;
+                                let size_changed = state.cache_key.bounds.size != bounds.size;
+                                if origin_changed && probe.shifted_this_frame.insert(entity_id) {
+                                    let shifted = probe.shifted_this_frame.len();
+                                    let counts = &mut probe.counts;
+                                    if shifted == 1 {
+                                        counts.origin_shift_frames = counts.origin_shift_frames.saturating_add(1);
+                                    }
+                                    if shifted == 2 {
+                                        counts.multi_row_origin_shift_frames =
+                                            counts.multi_row_origin_shift_frames.saturating_add(1);
+                                    }
+                                    counts.max_shifted_rows_in_frame =
+                                        counts.max_shifted_rows_in_frame.max(shifted);
+                                }
+                                match (origin_changed, size_changed) {
+                                    (true, true) => &mut probe.counts.origin_and_size,
+                                    (true, false) => &mut probe.counts.origin_only,
+                                    (false, _) => &mut probe.counts.size_only,
+                                }
+                            }
                             Some(state) if state.cache_key.content_mask != content_mask => {
-                                &mut counts.content_mask
+                                &mut probe.counts.content_mask
                             }
                             Some(state) if state.cache_key.text_style != text_style => {
-                                &mut counts.text_style
+                                &mut probe.counts.text_style
                             }
-                            Some(_) if window.dirty_views.contains(&entity_id) => &mut counts.dirty,
-                            Some(_) if window.refreshing => &mut counts.refreshing,
-                            Some(state) if !state.painted => &mut counts.unpainted,
+                            Some(_) if window.dirty_views.contains(&entity_id) => &mut probe.counts.dirty,
+                            Some(_) if window.refreshing => &mut probe.counts.refreshing,
+                            Some(state) if !state.painted => &mut probe.counts.unpainted,
                             Some(state) if !window.prepaint_range_fits(&state.prepaint_range) => {
-                                &mut counts.prepaint_range
+                                &mut probe.counts.prepaint_range
                             }
                             Some(state) if !window.paint_range_fits(&state.paint_range) => {
-                                &mut counts.paint_range
+                                &mut probe.counts.paint_range
                             }
-                            Some(_) => &mut counts.reused,
+                            Some(_) => &mut probe.counts.reused,
                         });
 
                         if let Some(mut element_state) = element_state
