@@ -25,6 +25,8 @@ pub struct CachedPrepaintProbe {
     pub first_observed_rows: Vec<CachedRowOriginSample>,
     pub first_affected_draw: Option<u32>,
     pub first_shifted_rows: Vec<CachedRowOriginSample>,
+    pub first_draw_geometry: Vec<CachedSidebarDrawGeometry>,
+    pub first_affected_geometry: Option<CachedSidebarDrawGeometry>,
     pub content_mask: u32,
     pub text_style: u32,
     pub dirty: u32,
@@ -51,6 +53,25 @@ pub struct CachedRowSlotSample {
     pub scroll_offset: crate::Point<Pixels>,
 }
 
+/// Layout observations for one sidebar probe draw.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CachedSidebarDrawGeometry {
+    pub draw: u32,
+    pub entrance_inset: Option<Pixels>,
+    pub ready_content_y: Option<Pixels>,
+    pub filter_control_y: Option<Pixels>,
+    pub viewport_y: Option<Pixels>,
+}
+
+/// Add a layout observation while the isolated probe is active.
+pub fn sample_cached_sidebar_geometry(sample: impl FnOnce(&mut CachedSidebarDrawGeometry)) {
+    PREPAINT_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut() {
+            sample(&mut probe.geometry);
+        }
+    });
+}
+
 const MAX_ROW_SAMPLES: usize = 32;
 
 thread_local! {
@@ -64,9 +85,22 @@ struct ActivePrepaintProbe {
     shifted_this_frame: FxHashSet<EntityId>,
     draw: u32,
     slots: FxHashMap<EntityId, CachedRowSlotSample>,
+    geometry: CachedSidebarDrawGeometry,
 }
 
 impl ActivePrepaintProbe {
+    fn finish_geometry(&mut self) {
+        if self.geometry.entrance_inset.is_none() {
+            return;
+        }
+        if self.counts.first_draw_geometry.len() < 8 {
+            self.counts.first_draw_geometry.push(self.geometry);
+        }
+        if self.counts.first_affected_draw == Some(self.draw) {
+            self.counts.first_affected_geometry = Some(self.geometry);
+        }
+    }
+
     fn sample_origin(
         &mut self,
         entity: EntityId,
@@ -98,6 +132,7 @@ pub fn sample_cached_prepaint_slot(entity: EntityId, slot: CachedRowSlotSample) 
             && probe.entities.contains(&entity)
         {
             probe.slots.insert(entity, slot);
+            probe.geometry.viewport_y = Some(slot.scroll_origin.y);
         }
     });
 }
@@ -105,9 +140,14 @@ pub fn sample_cached_prepaint_slot(entity: EntityId, slot: CachedRowSlotSample) 
 pub(crate) fn start_cached_prepaint_probe_frame() {
     PREPAINT_PROBE.with(|probe| {
         if let Some(probe) = probe.borrow_mut().as_mut() {
+            probe.finish_geometry();
             probe.shifted_this_frame.clear();
             probe.slots.clear();
             probe.draw = probe.draw.saturating_add(1);
+            probe.geometry = CachedSidebarDrawGeometry {
+                draw: probe.draw,
+                ..Default::default()
+            };
         }
     });
 }
@@ -121,13 +161,19 @@ pub fn start_cached_prepaint_probe(entities: impl IntoIterator<Item = EntityId>)
             shifted_this_frame: FxHashSet::default(),
             draw: 0,
             slots: FxHashMap::default(),
+            geometry: CachedSidebarDrawGeometry::default(),
         });
     });
 }
 
 /// Stop counting and take the aggregated decisions.
 pub fn finish_cached_prepaint_probe() -> Option<CachedPrepaintProbe> {
-    PREPAINT_PROBE.with(|probe| probe.borrow_mut().take().map(|probe| probe.counts))
+    PREPAINT_PROBE.with(|probe| {
+        probe.borrow_mut().take().map(|mut probe| {
+            probe.finish_geometry();
+            probe.counts
+        })
+    })
 }
 
 fn count_cached_prepaint(
