@@ -5,7 +5,7 @@ use crate::{
 };
 use crate::{Empty, Window};
 use anyhow::Result;
-use collections::FxHashSet;
+use collections::{FxHashMap, FxHashSet};
 use refineable::Refineable;
 use std::mem;
 use std::{any::TypeId, fmt, ops::Range};
@@ -21,6 +21,10 @@ pub struct CachedPrepaintProbe {
     pub origin_shift_frames: u32,
     pub multi_row_origin_shift_frames: u32,
     pub max_shifted_rows_in_frame: usize,
+    pub first_observed_draw: Option<u32>,
+    pub first_observed_rows: Vec<CachedRowOriginSample>,
+    pub first_affected_draw: Option<u32>,
+    pub first_shifted_rows: Vec<CachedRowOriginSample>,
     pub content_mask: u32,
     pub text_style: u32,
     pub dirty: u32,
@@ -31,6 +35,24 @@ pub struct CachedPrepaintProbe {
     pub reused: u32,
 }
 
+/// Geometry recorded for a retained sidebar row, in window pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct CachedRowOriginSample {
+    pub entity: EntityId,
+    pub delta: crate::Point<Pixels>,
+    pub slot: Option<CachedRowSlotSample>,
+}
+
+/// Geometry sampled from the sidebar slot before its child prepaints.
+#[derive(Clone, Copy, Debug)]
+pub struct CachedRowSlotSample {
+    pub origin: crate::Point<Pixels>,
+    pub scroll_origin: crate::Point<Pixels>,
+    pub scroll_offset: crate::Point<Pixels>,
+}
+
+const MAX_ROW_SAMPLES: usize = 32;
+
 thread_local! {
     static PREPAINT_PROBE: std::cell::RefCell<Option<ActivePrepaintProbe>> =
         const { std::cell::RefCell::new(None) };
@@ -40,12 +62,52 @@ struct ActivePrepaintProbe {
     entities: FxHashSet<EntityId>,
     counts: CachedPrepaintProbe,
     shifted_this_frame: FxHashSet<EntityId>,
+    draw: u32,
+    slots: FxHashMap<EntityId, CachedRowSlotSample>,
+}
+
+impl ActivePrepaintProbe {
+    fn sample_origin(
+        &mut self,
+        entity: EntityId,
+        delta: crate::Point<Pixels>,
+        origin_changed: bool,
+    ) {
+        let sample = CachedRowOriginSample {
+            entity,
+            delta,
+            slot: self.slots.get(&entity).copied(),
+        };
+        let first_draw = *self.counts.first_observed_draw.get_or_insert(self.draw);
+        if self.draw == first_draw && self.counts.first_observed_rows.len() < MAX_ROW_SAMPLES {
+            self.counts.first_observed_rows.push(sample);
+        }
+        if origin_changed {
+            let first_shift = *self.counts.first_affected_draw.get_or_insert(self.draw);
+            if self.draw == first_shift && self.counts.first_shifted_rows.len() < MAX_ROW_SAMPLES {
+                self.counts.first_shifted_rows.push(sample);
+            }
+        }
+    }
+}
+
+/// Associate a tracked entity's slot geometry with its current draw.
+pub fn sample_cached_prepaint_slot(entity: EntityId, slot: CachedRowSlotSample) {
+    PREPAINT_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut()
+            && probe.entities.contains(&entity)
+        {
+            probe.slots.insert(entity, slot);
+        }
+    });
 }
 
 pub(crate) fn start_cached_prepaint_probe_frame() {
     PREPAINT_PROBE.with(|probe| {
         if let Some(probe) = probe.borrow_mut().as_mut() {
             probe.shifted_this_frame.clear();
+            probe.slots.clear();
+            probe.draw = probe.draw.saturating_add(1);
         }
     });
 }
@@ -57,6 +119,8 @@ pub fn start_cached_prepaint_probe(entities: impl IntoIterator<Item = EntityId>)
             entities: entities.into_iter().collect(),
             counts: CachedPrepaintProbe::default(),
             shifted_this_frame: FxHashSet::default(),
+            draw: 0,
+            slots: FxHashMap::default(),
         });
     });
 }
@@ -459,46 +523,55 @@ impl<V: View> Element for ViewElement<V> {
                         let content_mask = window.content_mask();
                         let text_style = window.text_style();
 
-                        count_cached_prepaint(entity_id, |probe| match element_state.as_ref() {
-                            None => &mut probe.counts.missing_state,
-                            Some(state) if state.cache_key.bounds != bounds => {
-                                let origin_changed = state.cache_key.bounds.origin != bounds.origin;
-                                let size_changed = state.cache_key.bounds.size != bounds.size;
-                                if origin_changed && probe.shifted_this_frame.insert(entity_id) {
-                                    let shifted = probe.shifted_this_frame.len();
-                                    let counts = &mut probe.counts;
-                                    if shifted == 1 {
-                                        counts.origin_shift_frames = counts.origin_shift_frames.saturating_add(1);
+                        count_cached_prepaint(entity_id, |probe| {
+                            if let Some(state) = element_state.as_ref() {
+                                probe.sample_origin(
+                                    entity_id,
+                                    bounds.origin - state.cache_key.bounds.origin,
+                                    bounds.origin != state.cache_key.bounds.origin,
+                                );
+                            }
+                            match element_state.as_ref() {
+                                None => &mut probe.counts.missing_state,
+                                Some(state) if state.cache_key.bounds != bounds => {
+                                    let origin_changed = state.cache_key.bounds.origin != bounds.origin;
+                                    let size_changed = state.cache_key.bounds.size != bounds.size;
+                                    if origin_changed && probe.shifted_this_frame.insert(entity_id) {
+                                        let shifted = probe.shifted_this_frame.len();
+                                        let counts = &mut probe.counts;
+                                        if shifted == 1 {
+                                            counts.origin_shift_frames = counts.origin_shift_frames.saturating_add(1);
+                                        }
+                                        if shifted == 2 {
+                                            counts.multi_row_origin_shift_frames =
+                                                counts.multi_row_origin_shift_frames.saturating_add(1);
+                                        }
+                                        counts.max_shifted_rows_in_frame =
+                                            counts.max_shifted_rows_in_frame.max(shifted);
                                     }
-                                    if shifted == 2 {
-                                        counts.multi_row_origin_shift_frames =
-                                            counts.multi_row_origin_shift_frames.saturating_add(1);
+                                    match (origin_changed, size_changed) {
+                                        (true, true) => &mut probe.counts.origin_and_size,
+                                        (true, false) => &mut probe.counts.origin_only,
+                                        (false, _) => &mut probe.counts.size_only,
                                     }
-                                    counts.max_shifted_rows_in_frame =
-                                        counts.max_shifted_rows_in_frame.max(shifted);
                                 }
-                                match (origin_changed, size_changed) {
-                                    (true, true) => &mut probe.counts.origin_and_size,
-                                    (true, false) => &mut probe.counts.origin_only,
-                                    (false, _) => &mut probe.counts.size_only,
+                                Some(state) if state.cache_key.content_mask != content_mask => {
+                                    &mut probe.counts.content_mask
                                 }
+                                Some(state) if state.cache_key.text_style != text_style => {
+                                    &mut probe.counts.text_style
+                                }
+                                Some(_) if window.dirty_views.contains(&entity_id) => &mut probe.counts.dirty,
+                                Some(_) if window.refreshing => &mut probe.counts.refreshing,
+                                Some(state) if !state.painted => &mut probe.counts.unpainted,
+                                Some(state) if !window.prepaint_range_fits(&state.prepaint_range) => {
+                                    &mut probe.counts.prepaint_range
+                                }
+                                Some(state) if !window.paint_range_fits(&state.paint_range) => {
+                                    &mut probe.counts.paint_range
+                                }
+                                Some(_) => &mut probe.counts.reused,
                             }
-                            Some(state) if state.cache_key.content_mask != content_mask => {
-                                &mut probe.counts.content_mask
-                            }
-                            Some(state) if state.cache_key.text_style != text_style => {
-                                &mut probe.counts.text_style
-                            }
-                            Some(_) if window.dirty_views.contains(&entity_id) => &mut probe.counts.dirty,
-                            Some(_) if window.refreshing => &mut probe.counts.refreshing,
-                            Some(state) if !state.painted => &mut probe.counts.unpainted,
-                            Some(state) if !window.prepaint_range_fits(&state.prepaint_range) => {
-                                &mut probe.counts.prepaint_range
-                            }
-                            Some(state) if !window.paint_range_fits(&state.paint_range) => {
-                                &mut probe.counts.paint_range
-                            }
-                            Some(_) => &mut probe.counts.reused,
                         });
 
                         if let Some(mut element_state) = element_state
